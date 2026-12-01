@@ -81,7 +81,12 @@ bun run tauri build
 ## Download desktop builds
 
 Download the latest Windows NSIS installer (`.exe`), macOS disk image (`.dmg`),
-or Linux AppImage from [GitHub Releases](https://github.com/gustawalk/kodama/releases).
+or Linux package (`.deb` or AppImage) from [GitHub Releases](https://github.com/gustawalk/kodama/releases).
+
+On 64-bit Ubuntu (Intel or AMD), download the `_amd64.deb` file and install it
+with `sudo apt install ./Kodama_<version>_amd64.deb`, replacing `<version>` with
+the version in the downloaded filename.
+
 Version tags trigger the release workflow, which publishes these downloads and
 an updater manifest with signed update artifacts. A manual run of **Actions →
 Build and release desktop application** creates temporary workflow artifacts
@@ -145,7 +150,7 @@ Kodama checks GitHub Releases for signed updates when the desktop app starts.
 Settings > General shows the installed version and lets you check again. A new
 version is installed only after you review its release notes and confirm.
 Use **View patch notes** in Settings > General to revisit notes for this and earlier versions.
-The release workflow builds Windows NSIS, macOS, and Linux AppImage
+The release workflow builds Windows NSIS, macOS, and Linux `.deb` and AppImage
 downloads, publishes `updater.json` with release notes, and deletes temporary
 workflow artifacts after publication. Configure the repository secrets
 `KODAMA_TAURI_SIGNING_PRIVATE_KEY` and
