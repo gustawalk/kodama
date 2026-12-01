@@ -8,7 +8,7 @@ describe("release updater manifest", () => {
   test("maps signed installers and release notes to all published platforms", async () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "kodama-release-"));
     try {
-      for (const file of ["Kodama-setup.exe", "Kodama.AppImage", "Kodama.app.tar.gz"]) {
+      for (const file of ["Kodama-setup.exe", "Kodama.AppImage", "Kodama_0.2.0_amd64.deb", "Kodama.app.tar.gz"]) {
         await writeFile(path.join(directory, file), "bundle");
         await writeFile(path.join(directory, `${file}.sig`), `${file}-signature`);
       }
@@ -27,6 +27,10 @@ describe("release updater manifest", () => {
         url: "https://github.com/gustawalk/kodama/releases/download/v0.2.0/Kodama-setup.exe",
       });
       expect(result.platforms["linux-x86_64"].signature).toBe("Kodama.AppImage-signature");
+      expect(result.platforms["linux-x86_64-deb"]).toEqual({
+        signature: "Kodama_0.2.0_amd64.deb-signature",
+        url: "https://github.com/gustawalk/kodama/releases/download/v0.2.0/Kodama_0.2.0_amd64.deb",
+      });
       expect(result.platforms["darwin-aarch64"].signature).toBe("Kodama.app.tar.gz-signature");
     } finally {
       await rm(directory, { recursive: true, force: true });

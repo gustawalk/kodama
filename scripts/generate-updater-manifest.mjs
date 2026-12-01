@@ -29,6 +29,7 @@ export async function generateUpdaterManifest({ assetsDirectory, releaseTag, rep
     platforms: {
       "windows-x86_64": await platformAsset(".exe"),
       "linux-x86_64": await platformAsset(".AppImage"),
+      "linux-x86_64-deb": await platformAsset(".deb"),
       "darwin-aarch64": await platformAsset(".app.tar.gz"),
     },
   };
