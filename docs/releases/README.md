@@ -1,6 +1,14 @@
 # Patch notes
 
 <details open>
+<summary>Kodama 1.6.0</summary>
+
+- Install Kodama on 64-bit Ubuntu with the new `.deb` package. The AppImage is also available.
+- Check for and install signed updates from Kodama when using the `.deb` package.
+
+</details>
+
+<details>
 <summary>Kodama 1.5.3</summary>
 
 - Fix native state access for session cookies and socket connections.
