@@ -2,6 +2,7 @@
 // Accounts and tokens live only in memory and reset when this process stops.
 import { createChatModule } from "./chat.js";
 const TOKEN_LIFETIME_SECONDS = 900;
+const DEMO_UPLOAD_BYTES_PER_SECOND = 64 * 1024 * 1024 / 10;
 const ALLOWED_STATUSES = new Set([200, 201, 400, 404, 418, 500]);
 
 const json = (body, status = 200, headers = {}) => Response.json(body, {
@@ -133,6 +134,18 @@ export function createDemoApi() {
       for (const [token, session] of sessions) if (session.accountId === accountId) sessions.delete(token);
       return new Response(null, { status: 204 });
     }
+    if (path === "/diagnostics/upload" && method === "POST") {
+      if (!request.body) return failure(400, "missing_file", "Send a file as the request body");
+      const started = performance.now();
+      let bytes = 0;
+      for await (const chunk of request.body) {
+        bytes += chunk.byteLength;
+        const waitMs = (bytes / DEMO_UPLOAD_BYTES_PER_SECOND) * 1000 - (performance.now() - started);
+        if (waitMs > 0) await Bun.sleep(waitMs);
+      }
+      if (!bytes) return failure(400, "missing_file", "Send a non-empty file");
+      return json({ bytes, uploadMs: Math.round(performance.now() - started) });
+    }
     if (path === "/diagnostics/echo" && method === "POST") {
       const body = await request.json().catch(() => null);
       if (body === null) return failure(400, "invalid_json", "Send a JSON body");
@@ -152,7 +165,7 @@ export function createDemoApi() {
       const status = Number(statusCode);
       return ALLOWED_STATUSES.has(status) ? json({ status, message: `Demo response ${status}` }, status) : failure(400, "unsupported_status", "Choose 200, 201, 400, 404, 418, or 500");
     }
-    const allowed = path === "/accounts" ? "GET, POST" : accountId ? "GET, PATCH, DELETE" : path === "/health" || path === "/openapi.json" || path === "/me" || path === "/protected" || path === "/diagnostics/cookies" || path === "/diagnostics/cookies/long" || statusCode ? "GET" : path === "/login" || path === "/logout" || path === "/diagnostics/echo" ? "POST" : null;
+    const allowed = path === "/accounts" ? "GET, POST" : accountId ? "GET, PATCH, DELETE" : path === "/health" || path === "/openapi.json" || path === "/me" || path === "/protected" || path === "/diagnostics/cookies" || path === "/diagnostics/cookies/long" || statusCode ? "GET" : path === "/login" || path === "/logout" || (path === "/diagnostics/echo" || path === "/diagnostics/upload") ? "POST" : null;
     return allowed ? failure(405, "method_not_allowed", `Use ${allowed} for this route`, { Allow: allowed }) : failure(404, "not_found", "Route not found");
   };
 }
