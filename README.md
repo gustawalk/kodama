@@ -55,6 +55,11 @@ that script once, then run Login. Protected routes import with Bearer
 and reset on restart. No demo requests or account data are written to disk by
 the example server.
 
+To try upload progress, create a 64 MiB sample with `dd if=/dev/zero of=/tmp/kodama-demo-upload.bin bs=1048576 count=64`
+on Linux or macOS. Send it with **Body → Binary file** to
+`POST http://127.0.0.1:8787/diagnostics/upload`. The demo paces the request so it
+takes about 10 seconds.
+
 To try live sockets, import [demo-chat.kodama.json](examples/demo-chat.kodama.json)
 from **Settings → Import & export** and choose **Merge**. It adds two saved chat
 requests. Open either one, click **Connect**, then **Send event**. Open the
@@ -97,16 +102,17 @@ without publishing a release.
 - Collections, folders, saved requests, tabs, search, duplication, context-menu renaming, pointer drag ordering with edge scrolling,
   and expandable session history with URL, timestamp, size, and response access.
 - HTTP methods, `:id` path parameters, URL and query parameters, enabled headers, Basic and Bearer
-  auth, JSON/text bodies, URL-encoded forms, and text multipart fields.
+  auth, JSON/text bodies, URL-encoded forms, raw binary uploads, and multipart text and file fields.
+  File uploads stream from disk and display progress and estimated time remaining.
 - Saved WebSocket and Socket.IO requests with live connection status, JSON or text
   messages, a timestamped event log, headers, auth, Socket.IO path and namespace,
   saved messages, and native recurring message schedules. Each open tab keeps its connection until you disconnect
   or close the tab. Socket messages support the same `{{...}}` variables as HTTP.
-- Response status, headers, formatted JSON/text, timing, size, and binary
+- Response status, headers, formatted JSON with line numbers, text, timing, size, and binary
   download. Dock the resizable response below or beside the editor, navigate search matches,
   copy response text, and inspect session cookies.
-- Per-request timeout (30 seconds by default), up to ten redirects, and normal
-  TLS certificate verification.
+- Per-request timeout (30 seconds by default, or set it to `0` for no timeout),
+  up to ten redirects, and normal TLS certificate verification.
 - Pre-request and post-response JavaScript scripts with limited APIs and runtime
   variables.
 - Environments, collection variables, global defaults, and an editable runtime
@@ -245,9 +251,9 @@ runtime are not evaluated.
 
 ## Current limits
 
-The MVP covers REST over HTTP/HTTPS. It does not yet provide GraphQL, gRPC,
-WebSocket, cloud sync, Postman file compatibility, proxy settings, or multipart
-file attachments. The cookie jar and request history last for the app session.
+Kodama supports HTTP/HTTPS, WebSocket, and Socket.IO. GraphQL, gRPC, cloud sync,
+Postman file compatibility, and proxy settings are outside the current scope.
+The cookie jar and request history last for the app session.
 The script engine has
 operation/size limits but no hard wall-clock kill for every possible JavaScript
 expression. The release workflow builds on Windows, macOS, and Linux hosts.

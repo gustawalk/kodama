@@ -1,6 +1,17 @@
 # Patch notes
 
 <details open>
+<summary>Kodama 1.7.0</summary>
+
+- Upload local files as a binary request body or alongside text fields in a multipart form. Both modes stream files from disk and show upload progress and estimated time remaining.
+- Set a longer timeout for large requests or enter 0 to disable it. The default remains 30 seconds.
+- Import and export cURL commands with file attachments. Review imported attachment paths before sending.
+- See line numbers in formatted JSON responses.
+- Try the paced binary upload endpoint in the demo API and its OpenAPI document.
+
+</details>
+
+<details>
 <summary>Kodama 1.6.0</summary>
 
 - Install Kodama on 64-bit Ubuntu with the new `.deb` package. The AppImage is also available.

@@ -1,3 +1,4 @@
+import v170 from "../docs/releases/v1.7.0.md?raw";
 import v160 from "../docs/releases/v1.6.0.md?raw";
 import v153 from "../docs/releases/v1.5.3.md?raw";
 import v152 from "../docs/releases/v1.5.2.md?raw";
@@ -20,6 +21,7 @@ const parseNotes = (source: string) => {
 };
 
 export const releaseNotes = [
+  v170,
   v160,
   v153,
   v152,
