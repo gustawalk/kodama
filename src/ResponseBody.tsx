@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { EditorState, StateEffect, StateField } from "@codemirror/state";
-import { Decoration, EditorView } from "@codemirror/view";
+import { Decoration, EditorView, lineNumbers } from "@codemirror/view";
 import type { DecorationSet } from "@codemirror/view";
 import { json } from "@codemirror/lang-json";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
@@ -66,7 +66,7 @@ export function ResponseBody({
           EditorView.editable.of(false),
           EditorView.lineWrapping,
           searchDecorations,
-          ...(isJson ? [json(), responseJsonHighlight] : []),
+          ...(isJson ? [lineNumbers(), json(), responseJsonHighlight] : []),
         ],
       }),
       parent: host.current,
