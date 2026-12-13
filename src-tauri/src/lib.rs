@@ -199,12 +199,15 @@ impl SessionCookies {
 #[tauri::command]
 async fn send_request(
     input: RunInput,
+    upload_progress: Option<tauri::ipc::JavaScriptChannelId>,
+    webview: tauri::Webview,
     active: State<'_, ActiveRequests>,
     cookies: State<'_, SessionCookies>,
 ) -> Result<RunResult, String> {
     let started = Instant::now();
     let id = input.request.id.clone();
     let client = cookies.client()?;
+    let upload_progress = upload_progress.map(|id| id.channel_on(webview));
     let (sender, receiver) = oneshot::channel();
     active
         .0
@@ -212,7 +215,7 @@ async fn send_request(
         .map_err(|_| "Request manager is unavailable")?
         .insert(id.clone(), sender);
     let result = tokio::select! {
-        result = engine::execute_with_client(input, client) => result,
+        result = engine::execute_with_client(input, client, upload_progress) => result,
         _ = receiver => Err("Request canceled".into()),
     };
     active
@@ -291,6 +294,7 @@ pub fn run() {
             storage::import_store,
             storage::import_openapi_file,
             storage::pick_source_file,
+            storage::pick_upload_file,
             storage::read_source_file,
             storage::source_file_stamp,
             storage::source_file_stamps,

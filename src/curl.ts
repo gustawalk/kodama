@@ -67,19 +67,32 @@ export function importCurl(command: string): ApiRequest {
       });
     } else if (["-d", "--data", "--data-raw", "--data-binary"].includes(arg)) {
       const part = take();
-      if (part.startsWith("@")) throw new Error("cURL file bodies are not supported");
-      data += (data ? "&" : "") + part;
-    } else if (["-F", "--form"].includes(arg)) {
+      if (arg === "--data-binary" && part.startsWith("@")) {
+        if (request.body.filePath !== undefined || part === "@-" || part === "@")
+          throw new Error("Choose one local file for the binary body");
+        request.body.filePath = part.slice(1);
+      } else {
+        if (arg !== "--data-raw" && part.startsWith("@"))
+          throw new Error("Use --data-binary for a local file body");
+        data += (data ? "&" : "") + part;
+      }
+    } else if (["-F", "--form", "--form-string"].includes(arg)) {
       form = true;
       const pair = take();
       const equal = pair.indexOf("=");
       if (equal < 1) throw new Error(`Invalid form field: ${pair}`);
-      if (pair.slice(equal + 1).startsWith("@"))
-        throw new Error("cURL file attachments are not supported");
+      const value = pair.slice(equal + 1);
+      const file = arg !== "--form-string" && value.startsWith("@");
+      const path = file ? value.slice(1) : "";
+      if (file && (!path || path === "-"))
+        throw new Error("Choose a local file for the multipart field");
+      if (file && !path.startsWith('"') && /[;,]/.test(path))
+        throw new Error("Use a quoted path for a single multipart file");
       request.body.fields.push({
         ...entry(),
         key: pair.slice(0, equal),
-        value: pair.slice(equal + 1),
+        value: file ? "" : value,
+        ...(file ? { filePath: path.startsWith('"') ? JSON.parse(path) : path } : {}),
       });
     } else if (["-u", "--user"].includes(arg)) {
       const user = take();
@@ -116,8 +129,14 @@ export function importCurl(command: string): ApiRequest {
   request.url = getWithData && data ? `${url}${url.includes("?") ? "&" : "?"}${data}` : url;
   const segments = url.split("/").filter(Boolean);
   request.name = segments[segments.length - 1]?.split("?")[0] || "Imported request";
-  request.method = method || (data || form ? "POST" : "GET");
-  if (form) request.body.kind = "multipart";
+  const binary = request.body.filePath !== undefined;
+  if (binary && (data || form || getWithData))
+    throw new Error("A binary file body cannot be combined with cURL data or form options");
+  request.method = method || (data || form || binary ? "POST" : "GET");
+  if (binary || request.body.fields.some((field) => field.filePath !== undefined))
+    request.trusted = false;
+  if (binary) request.body.kind = "binary";
+  else if (form) request.body.kind = "multipart";
   else if (data && !getWithData) {
     request.body.text = data;
     request.body.kind = request.headers.some(
@@ -141,9 +160,17 @@ export function exportCurl(request: ApiRequest): string {
   if (query.length)
     url += `${url.includes("?") ? "&" : "?"}${new URLSearchParams(query.map((row) => [row.key, row.value])).toString().replace(/\+/g, "%20")}`;
   const parts = ["curl", "-X", request.method, quote(url)];
-  request.headers
-    .filter((item) => item.enabled && item.key)
-    .forEach((item) => parts.push("-H", quote(`${item.key}: ${item.value}`)));
+  const binary = request.body.kind === "binary";
+  const multipart = request.body.kind === "multipart";
+  const headers = request.headers.filter((item) => item.enabled && item.key.trim());
+  for (const { key, value } of headers) {
+    const name = key.trim().toLowerCase();
+    if ((binary || multipart) && name === "content-length") continue;
+    if (multipart && name === "content-type") continue;
+    parts.push("-H", quote(`${key}: ${value}`));
+  }
+  if (binary && !headers.some(({ key }) => key.trim().toLowerCase() === "content-type"))
+    parts.push("-H", quote("Content-Type: application/octet-stream"));
   if (request.auth.kind === "basic")
     parts.push("-u", quote(`${request.auth.username}:${request.auth.password}`));
   if (request.auth.kind === "bearer")
@@ -156,10 +183,18 @@ export function exportCurl(request: ApiRequest): string {
       quote(request.body.text),
     );
   if (request.body.kind === "text") parts.push("--data-raw", quote(request.body.text));
+  if (request.body.kind === "binary" && request.body.filePath)
+    parts.push("--data-binary", quote(`@${request.body.filePath}`));
   if (request.body.kind === "multipart")
     request.body.fields
       .filter((item) => item.enabled && item.key)
-      .forEach((item) => parts.push("-F", quote(`${item.key}=${item.value}`)));
+      .forEach((item) => {
+        if (item.filePath) {
+          parts.push("-F", quote(`${item.key}=@${JSON.stringify(item.filePath)}`));
+        } else if (item.filePath === undefined) {
+          parts.push("--form-string", quote(`${item.key}=${item.value}`));
+        }
+      });
   if (request.body.kind === "form")
     parts.push(
       "-H",

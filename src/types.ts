@@ -3,6 +3,7 @@ export type Entry = {
   key: string;
   value: string;
   enabled: boolean;
+  filePath?: string;
 };
 export type Variable = {
   id: string;
@@ -16,7 +17,7 @@ export type Auth = {
   password: string;
   token: string;
 };
-export type Body = { kind: string; text: string; fields: Entry[] };
+export type Body = { kind: string; text: string; fields: Entry[]; filePath?: string };
 export type SocketMessageExample = {
   id: string;
   name: string;

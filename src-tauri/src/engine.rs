@@ -1,6 +1,7 @@
 use crate::model::{Entry, RunInput, RunResult, Variable};
 use crate::script::{run_script, ScriptResponse};
 use base64::Engine;
+use futures_util::StreamExt;
 #[cfg(test)]
 use reqwest::cookie::Jar;
 use reqwest::{
@@ -10,9 +11,12 @@ use reqwest::{
 use std::{
     collections::HashMap,
     error::Error,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use tauri::ipc::Channel;
+use tokio::io::AsyncReadExt;
+use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 const MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
@@ -264,10 +268,113 @@ pub fn build_client(
 
 #[cfg(test)]
 pub async fn execute_with_jar(input: RunInput, jar: Arc<Jar>) -> Result<RunResult, String> {
-    execute_with_client(input, build_client(jar)?).await
+    execute_with_client(input, build_client(jar)?, None).await
 }
 
-pub async fn execute_with_client(input: RunInput, client: Client) -> Result<RunResult, String> {
+async fn open_upload(path: &str, label: &str) -> Result<(tokio::fs::File, u64), String> {
+    if path.is_empty() {
+        return Err(format!("Choose a file for the {label}."));
+    }
+    let error = |error| format!("Could not read file {path} for the {label}: {error}");
+    let metadata = tokio::fs::metadata(path).await.map_err(error)?;
+    if !metadata.is_file() {
+        return Err(format!("Choose a regular file for the {label}: {path}"));
+    }
+    let file = tokio::fs::File::open(path).await.map_err(error)?;
+    let length = file.metadata().await.map_err(error)?.len();
+    Ok((file, length))
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadProgress {
+    sent_bytes: u64,
+    total_bytes: u64,
+    elapsed_ms: u64,
+}
+
+struct UploadTracker {
+    channel: Channel<UploadProgress>,
+    state: Mutex<UploadTransfer>,
+}
+
+struct UploadTransfer {
+    sent: u64,
+    total: u64,
+    started: Instant,
+    last_update: Instant,
+}
+
+impl UploadTracker {
+    fn new(channel: Channel<UploadProgress>) -> Self {
+        let now = Instant::now();
+        Self {
+            channel,
+            state: Mutex::new(UploadTransfer {
+                sent: 0,
+                total: 0,
+                started: now,
+                last_update: now,
+            }),
+        }
+    }
+
+    fn start(&self, total: u64) {
+        if let Ok(mut state) = self.state.lock() {
+            state.total = total;
+            state.started = Instant::now();
+            state.last_update = state.started;
+            self.report(&state, state.started);
+        }
+    }
+
+    fn advance(&self, bytes: usize) {
+        if let Ok(mut state) = self.state.lock() {
+            state.sent += bytes as u64;
+            let now = Instant::now();
+            if state.sent == state.total
+                || now.duration_since(state.last_update) >= Duration::from_millis(200)
+            {
+                state.last_update = now;
+                self.report(&state, now);
+            }
+        }
+    }
+
+    fn report(&self, state: &UploadTransfer, now: Instant) {
+        let _ = self.channel.send(UploadProgress {
+            sent_bytes: state.sent,
+            total_bytes: state.total,
+            elapsed_ms: now.duration_since(state.started).as_millis() as u64,
+        });
+    }
+}
+
+fn upload_body(
+    file: tokio::fs::File,
+    length: u64,
+    tracker: Option<Arc<UploadTracker>>,
+) -> reqwest::Body {
+    reqwest::Body::wrap_stream(ReaderStream::new(file.take(length)).map(move |chunk| {
+        if let (Some(tracker), Ok(bytes)) = (&tracker, &chunk) {
+            tracker.advance(bytes.len());
+        }
+        chunk
+    }))
+}
+
+fn request_timeout(timeout_ms: Option<u64>) -> Option<Duration> {
+    match timeout_ms.unwrap_or(30_000) {
+        0 => None,
+        millis => Some(Duration::from_millis(millis)),
+    }
+}
+
+pub async fn execute_with_client(
+    input: RunInput,
+    client: Client,
+    progress: Option<Channel<UploadProgress>>,
+) -> Result<RunResult, String> {
     let started = Instant::now();
     let mut variables = HashMap::new();
     apply_scope(&mut variables, &input.defaults);
@@ -284,6 +391,15 @@ pub async fn execute_with_client(input: RunInput, client: Client) -> Result<RunR
             "Scripts are disabled for this imported request. Review and trust it before sending."
                 .into(),
         );
+    }
+    if !request.trusted
+        && (request.body.kind == "binary"
+            || (request.body.kind == "multipart"
+                && request.body.fields.iter().any(|field| {
+                    field.enabled && !field.key.trim().is_empty() && field.file_path.is_some()
+                })))
+    {
+        return Err("Review and trust this imported request before sending local files.".into());
     }
     if !request.pre_script.trim().is_empty() {
         let output = run_script(&request.pre_script, &variables, &request, None)?;
@@ -306,7 +422,6 @@ pub async fn execute_with_client(input: RunInput, client: Client) -> Result<RunR
     let method = Method::from_bytes(request.method.as_bytes())
         .map_err(|e| format!("Invalid HTTP method: {e}"))?;
     let has_response_body = method != Method::HEAD;
-    let timeout = request.timeout_ms.unwrap_or(30_000).clamp(100, 300_000);
     let mut headers = HeaderMap::new();
     for (key, value) in resolve_entries(&request.headers, &variables, &runtime, "header")? {
         let name = HeaderName::from_bytes(key.as_bytes())
@@ -315,10 +430,24 @@ pub async fn execute_with_client(input: RunInput, client: Client) -> Result<RunR
             HeaderValue::from_str(&value).map_err(|e| format!("Invalid header value: {e}"))?;
         headers.append(name, value);
     }
-    let mut builder = client
-        .request(method, url)
-        .headers(headers)
-        .timeout(Duration::from_millis(timeout));
+    let binary = request.body.kind == "binary";
+    let multipart = request.body.kind == "multipart";
+    if binary || multipart {
+        headers.remove(reqwest::header::CONTENT_LENGTH);
+    }
+    if multipart {
+        headers.remove(reqwest::header::CONTENT_TYPE);
+    } else if binary {
+        headers
+            .entry(reqwest::header::CONTENT_TYPE)
+            .or_insert(HeaderValue::from_static("application/octet-stream"));
+    }
+    let mut builder = client.request(method, url).headers(headers);
+    if let Some(timeout) = request_timeout(request.timeout_ms) {
+        builder = builder.timeout(timeout);
+    }
+    let tracker = progress.map(|channel| Arc::new(UploadTracker::new(channel)));
+    let mut upload_bytes = None;
     match request.auth.kind.as_str() {
         "basic" => {
             builder = builder.basic_auth(
@@ -372,19 +501,51 @@ pub async fn execute_with_client(input: RunInput, client: Client) -> Result<RunR
                 "form field",
             )?)
         }
+        "binary" => {
+            let path = request.body.file_path.as_deref().unwrap_or_default();
+            let (file, length) = open_upload(path, "binary body").await?;
+            upload_bytes = Some(length);
+            builder = builder
+                .header(reqwest::header::CONTENT_LENGTH, length)
+                .body(upload_body(file, length, tracker.clone()));
+        }
         "multipart" => {
             let mut form = reqwest::multipart::Form::new();
-            for (key, value) in resolve_entries(
-                &request.body.fields,
-                &variables,
-                &runtime,
-                "multipart field",
-            )? {
-                form = form.text(key, value);
+            for field in request
+                .body
+                .fields
+                .iter()
+                .filter(|field| field.enabled && !field.key.trim().is_empty())
+            {
+                let key = interpolate_at(&field.key, &variables, &runtime, "multipart field")?;
+                let label = format!("multipart field {}", field.key);
+                if let Some(path) = &field.file_path {
+                    let (file, length) = open_upload(path, &label).await?;
+                    let filename = std::path::Path::new(path)
+                        .file_name()
+                        .ok_or_else(|| format!("Invalid filename for {label}"))?
+                        .to_string_lossy()
+                        .into_owned();
+                    upload_bytes = Some(upload_bytes.unwrap_or(0) + length);
+                    let part = reqwest::multipart::Part::stream_with_length(
+                        upload_body(file, length, tracker.clone()),
+                        length,
+                    )
+                    .file_name(filename)
+                    .mime_str("application/octet-stream")
+                    .map_err(|error| error.to_string())?;
+                    form = form.part(key, part);
+                } else {
+                    let value = interpolate_at(&field.value, &variables, &runtime, &label)?;
+                    form = form.text(key, value);
+                }
             }
             builder = builder.multipart(form);
         }
         _ => {}
+    }
+    if let (Some(tracker), Some(bytes)) = (&tracker, upload_bytes) {
+        tracker.start(bytes);
     }
     let mut response = builder.send().await.map_err(|e| {
         let kind = if e.is_timeout() {
@@ -551,6 +712,7 @@ mod tests {
     #[test]
     fn path_parameters_are_encoded_and_random_templates_resolve() {
         let row = Entry {
+            file_path: None,
             id: "id".into(),
             key: "id".into(),
             value: "a/b c".into(),
@@ -588,6 +750,139 @@ mod tests {
         assert!(random_value("company").unwrap().len() > 3);
         assert!(interpolate("{{$random.unknown}}", &HashMap::new(), &HashMap::new()).is_err());
         assert!(interpolate("{{random.unknown}}", &HashMap::new(), &HashMap::new()).is_err());
+    }
+
+    #[test]
+    fn request_timeout_preserves_the_default_and_allows_long_or_unlimited_requests() {
+        assert_eq!(request_timeout(None), Some(Duration::from_secs(30)));
+        assert_eq!(
+            request_timeout(Some(900_000)),
+            Some(Duration::from_secs(900))
+        );
+        assert_eq!(request_timeout(Some(0)), None);
+    }
+
+    #[test]
+    fn uploads_binary_and_multipart_files_to_a_local_receiver() {
+        use std::io::{BufRead, BufReader};
+
+        let path = std::env::temp_dir().join(format!("kodama-{}.bin", Uuid::new_v4()));
+        let bytes = [0, 255, 128, 10];
+        std::fs::write(&path, bytes).unwrap();
+        let path_string = path.to_str().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/upload", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut headers = String::new();
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    headers.push_str(&line);
+                }
+                let lower = headers.to_ascii_lowercase();
+                let length: usize = lower
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                received.push((headers, body));
+            }
+            received
+        });
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let send = |body: serde_json::Value| {
+            let request = serde_json::from_value(serde_json::json!({
+                "id": "upload", "name": "Upload", "method": "POST", "url": url,
+                "trusted": true, "timeoutMs": 0, "body": body
+            }))
+            .unwrap();
+            let events = Arc::clone(&events);
+            let progress = Channel::new(move |event| {
+                let tauri::ipc::InvokeResponseBody::Json(event) = event else {
+                    panic!("Expected JSON progress event");
+                };
+                let event: serde_json::Value = serde_json::from_str(&event).unwrap();
+                events.lock().unwrap().push((
+                    event["sentBytes"].as_u64().unwrap(),
+                    event["totalBytes"].as_u64().unwrap(),
+                ));
+                Ok(())
+            });
+            tauri::async_runtime::block_on(execute_with_client(
+                RunInput {
+                    request,
+                    defaults: vec![],
+                    collection_variables: vec![],
+                    environment_variables: vec![],
+                    runtime_variables: HashMap::new(),
+                },
+                Client::builder().no_proxy().build().unwrap(),
+                Some(progress),
+            ))
+        };
+        let binary = serde_json::json!({ "kind": "binary", "filePath": path_string });
+        send(binary.clone()).unwrap();
+        {
+            let events = events.lock().unwrap();
+            assert_eq!(events.first(), Some(&(0, 4)));
+            assert_eq!(events.last(), Some(&(4, 4)));
+        }
+        events.lock().unwrap().clear();
+        send(serde_json::json!({ "kind": "multipart", "fields": [
+            { "id": "text", "key": "item", "value": "caption" },
+            { "id": "file1", "key": "item", "filePath": path_string },
+            { "id": "file2", "key": "item", "filePath": path_string },
+            { "id": "disabled", "key": "ignored", "enabled": false, "filePath": "" }
+        ] }))
+        .unwrap();
+        {
+            let events = events.lock().unwrap();
+            assert_eq!(events.first(), Some(&(0, 8)));
+            assert_eq!(events.last(), Some(&(8, 8)));
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(send(binary).unwrap_err().contains(path_string));
+
+        let received = server.join().unwrap();
+        assert_eq!(received[0].1, bytes);
+        assert!(received[0]
+            .0
+            .contains("content-type: application/octet-stream"));
+        assert!(received[1]
+            .0
+            .contains("content-type: multipart/form-data; boundary="));
+        let multipart_text = String::from_utf8_lossy(&received[1].1);
+        assert_eq!(multipart_text.matches("name=\"item\"").count(), 3);
+        assert!(multipart_text.contains("caption"));
+        assert!(multipart_text.contains(path.file_name().unwrap().to_str().unwrap()));
+        assert_eq!(
+            received[1]
+                .1
+                .windows(bytes.len())
+                .filter(|window| *window == bytes)
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -659,6 +954,7 @@ mod tests {
         assert_eq!(first.runtime_variables["TOKEN"], "fresh-token");
         let mut protected = make("Protected", "GET", "/protected");
         protected.headers.push(Entry {
+            file_path: None,
             id: uuid::Uuid::new_v4().to_string(),
             key: "Authorization".into(),
             value: "Bearer {{_.TOKEN}}".into(),

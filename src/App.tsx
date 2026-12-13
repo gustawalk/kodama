@@ -1,7 +1,7 @@
 import { CookieManager } from "./CookieManager";
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type React from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { toast, Toaster } from "sonner";
 import {
   ArrowRight,
@@ -175,13 +175,76 @@ function withDefaultEnvironment(store: Store): Store {
   return { ...store, activeEnvironmentId: store.environments[0].id };
 }
 
+type UploadProgress = {
+  sentBytes: number;
+  totalBytes: number;
+  elapsedMs: number;
+};
+
+function UploadProgressBar({ sentBytes, totalBytes, elapsedMs }: UploadProgress) {
+  const complete = sentBytes >= totalBytes;
+  const percentage = complete ? 100 : Math.floor((sentBytes / totalBytes) * 100);
+  const etaSeconds =
+    !complete && sentBytes > 0 && elapsedMs >= 500
+      ? Math.ceil(((totalBytes - sentBytes) / sentBytes) * (elapsedMs / 1000))
+      : null;
+  const eta =
+    etaSeconds === null
+      ? ""
+      : etaSeconds >= 3600
+        ? `${Math.floor(etaSeconds / 3600)}h ${Math.floor((etaSeconds % 3600) / 60)}m`
+        : etaSeconds >= 60
+          ? `${Math.floor(etaSeconds / 60)}m ${etaSeconds % 60}s`
+          : `${etaSeconds}s`;
+  return (
+    <div className="upload-progress">
+      <div>
+        <span>{complete ? "Finishing request…" : "Uploading files…"}</span>
+        <span>
+          {percentage}%{eta && ` · ${eta} remaining`}
+        </span>
+      </div>
+      <progress
+        aria-label="File upload progress"
+        value={sentBytes || (complete ? 1 : 0)}
+        max={totalBytes || 1}
+      />
+    </div>
+  );
+}
+
+function UploadFile({ path, onChange }: { path?: string; onChange: (path: string) => void }) {
+  const pick = async () => {
+    try {
+      const selected = await invoke<string | null>("pick_upload_file");
+      if (selected !== null) onChange(selected);
+    } catch (err) {
+      toast.error(message(err));
+    }
+  };
+  return (
+    <div className="upload-file">
+      <button className="subtle small" title={path} onClick={() => void pick()}>
+        {path?.split(/[\\/]/).pop() || "Choose file"}
+      </button>
+      {path && (
+        <button className="text-button" aria-label="Clear file" onClick={() => onChange("")}>
+          Clear
+        </button>
+      )}
+    </div>
+  );
+}
+
 function Entries({
   rows,
   onChange,
   name,
   variables,
+  onFileChange,
 }: {
   rows: Entry[];
+  onFileChange?: (id: string, path: string | undefined) => void;
   onChange: (rows: Entry[]) => void;
   name: string;
   variables: Record<string, ResolvedVariable>;
@@ -212,13 +275,30 @@ function Entries({
             placeholder={name}
             onChange={(value) => edit(row.id, "key", value)}
           />
-          <VariableField
-            label="Value"
-            variables={variables}
-            value={row.value}
-            placeholder="Value or {{NAME}}"
-            onChange={(value) => edit(row.id, "value", value)}
-          />
+          <div className={onFileChange ? "multipart-value" : undefined}>
+            {onFileChange && (
+              <StyledSelect
+                ariaLabel="Field type"
+                value={row.filePath === undefined ? "text" : "file"}
+                options={[
+                  { value: "text", label: "Text" },
+                  { value: "file", label: "File" },
+                ]}
+                onChange={(type) => onFileChange(row.id, type === "file" ? "" : undefined)}
+              />
+            )}
+            {onFileChange && row.filePath !== undefined ? (
+              <UploadFile path={row.filePath} onChange={(path) => onFileChange(row.id, path)} />
+            ) : (
+              <VariableField
+                label="Value"
+                variables={variables}
+                value={row.value}
+                placeholder="Value or {{NAME}}"
+                onChange={(value) => edit(row.id, "value", value)}
+              />
+            )}
+          </div>
           <button
             className="icon"
             aria-label="Remove row"
@@ -372,7 +452,9 @@ function App() {
   const activeTabResult = selectedId ? tabResults[selectedId] : undefined;
   const response = activeTabResult?.response ?? null;
   const error = activeTabResult?.error ?? "";
-  const [busy, setBusy] = useState(false);
+  const [busyRequestId, setBusyRequestId] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
+  const busy = busyRequestId !== null;
   const [history, setHistory] = useState<
     {
       id: string;
@@ -1405,11 +1487,24 @@ function App() {
       return;
     const requestId = request.id;
     const sendGeneration = sendGenerationRef.current[requestId] ?? 0;
-    setBusy(true);
+    setBusyRequestId(requestId);
+    setUploadProgress(null);
     updateTabResult(requestId, { response: null, error: "", cookieText: "" });
     const startedAt = performance.now();
+    let sending = true;
+    const hasAttachments =
+      request.body.kind === "binary" ||
+      (request.body.kind === "multipart" &&
+        request.body.fields.some((field) => field.enabled && field.filePath !== undefined));
+    const progress =
+      hasAttachments || request.preScript
+        ? new Channel<UploadProgress>((value) => {
+            if (sending) setUploadProgress(value);
+          })
+        : null;
     try {
       const result = await invoke<RunResult>("send_request", {
+        uploadProgress: progress,
         input: {
           request,
           defaults: store.defaults ?? [],
@@ -1472,7 +1567,9 @@ function App() {
         ].slice(0, 40),
       );
     } finally {
-      setBusy(false);
+      sending = false;
+      setUploadProgress(null);
+      setBusyRequestId(null);
     }
   }
   useEffect(() => {
@@ -2749,9 +2846,9 @@ function App() {
                     <button
                       className={`send${busy ? " cancelling" : ""}`}
                       onClick={
-                        busy
+                        busyRequestId
                           ? () => {
-                              void invoke("cancel_request", { id: request.id });
+                              void invoke("cancel_request", { id: busyRequestId });
                             }
                           : send
                       }
@@ -2760,29 +2857,42 @@ function App() {
                       {busy ? "Cancel" : "Send"}
                     </button>
                   </div>
+                  {busyRequestId === request.id && uploadProgress && (
+                    <UploadProgressBar {...uploadProgress} />
+                  )}
                   {urlPreview && (
                     <div className="url-preview" aria-label="URL preview">
                       <span>Preview</span>
                       <code title={urlPreview}>{urlPreview}</code>
                     </div>
                   )}
-                  {!request.trusted && (request.preScript || request.postScript) && (
-                    <div className="trust">
-                      <div>
-                        <strong>Imported scripts are disabled</strong>
-                        <span>Review both scripts before enabling them.</span>
+                  {!request.trusted &&
+                    (request.preScript ||
+                      request.postScript ||
+                      request.body.kind === "binary" ||
+                      (request.body.kind === "multipart" &&
+                        request.body.fields.some(
+                          (field) =>
+                            field.enabled && field.key.trim() && field.filePath !== undefined,
+                        ))) && (
+                      <div className="trust">
+                        <div>
+                          <strong>Review imported request</strong>
+                          <span>
+                            Check scripts and local file paths before trusting this request.
+                          </span>
+                        </div>
+                        <button
+                          onClick={() =>
+                            editRequest((next) => {
+                              next.trusted = true;
+                            })
+                          }
+                        >
+                          Trust request
+                        </button>
                       </div>
-                      <button
-                        onClick={() =>
-                          editRequest((next) => {
-                            next.trusted = true;
-                          })
-                        }
-                      >
-                        Trust scripts
-                      </button>
-                    </div>
-                  )}
+                    )}
                   <nav className="editor-tabs">
                     {(["params", "headers", "auth", "body", "pre", "post"] as Panel[]).map(
                       (item) => (
@@ -2912,27 +3022,34 @@ function App() {
                             }
                           />
                         )}
-                        <label>Timeout (milliseconds, 100–300000)</label>
+                        <label htmlFor="request-timeout">
+                          Timeout in milliseconds (0 for no timeout)
+                        </label>
                         <input
+                          id="request-timeout"
                           type="number"
-                          min="100"
-                          max="300000"
+                          min="0"
+                          step="1"
                           placeholder="30000"
                           value={request.timeoutMs ?? ""}
-                          onChange={(event) =>
+                          onChange={(event) => {
+                            const { value, valueAsNumber } = event.currentTarget;
+                            if (
+                              value &&
+                              (!Number.isSafeInteger(valueAsNumber) || valueAsNumber < 0)
+                            )
+                              return;
                             editRequest((next) => {
-                              next.timeoutMs = event.target.value
-                                ? Number(event.target.value)
-                                : null;
-                            })
-                          }
+                              next.timeoutMs = value ? valueAsNumber : null;
+                            });
+                          }}
                         />
                       </div>
                     )}
                     {panel === "body" && (
                       <div className="body-editor">
                         <div className="body-types">
-                          {["none", "json", "text", "form", "multipart"].map((kind) => (
+                          {["none", "json", "text", "form", "multipart", "binary"].map((kind) => (
                             <label key={kind}>
                               <input
                                 type="radio"
@@ -2943,7 +3060,11 @@ function App() {
                                   })
                                 }
                               />
-                              {kind === "form" ? "URL encoded" : kind.toUpperCase()}
+                              {kind === "form"
+                                ? "URL encoded"
+                                : kind === "binary"
+                                  ? "Binary file"
+                                  : kind.toUpperCase()}
                             </label>
                           ))}
                           {request.body.kind === "json" && (
@@ -2988,11 +3109,31 @@ function App() {
                             />
                           </Suspense>
                         )}
+                        {request.body.kind === "binary" && (
+                          <UploadFile
+                            path={request.body.filePath}
+                            onChange={(path) =>
+                              editRequest((next) => {
+                                next.body.filePath = path;
+                              })
+                            }
+                          />
+                        )}
                         {["form", "multipart"].includes(request.body.kind) && (
                           <Entries
                             name="Field"
                             variables={resolvedVariables}
                             rows={request.body.fields}
+                            onFileChange={
+                              request.body.kind === "multipart"
+                                ? (id, path) => {
+                                    editRequest((next) => {
+                                      const field = next.body.fields.find((row) => row.id === id);
+                                      if (field) field.filePath = path;
+                                    });
+                                  }
+                                : undefined
+                            }
                             onChange={(rows) =>
                               editRequest((next) => {
                                 next.body.fields = rows;

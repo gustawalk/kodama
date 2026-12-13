@@ -23,6 +23,8 @@ pub struct Entry {
     pub value: String,
     #[serde(default = "enabled")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
 }
 
 fn enabled() -> bool {
@@ -51,6 +53,8 @@ pub struct Body {
     pub text: String,
     #[serde(default)]
     pub fields: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

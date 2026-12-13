@@ -17,7 +17,7 @@ const withoutGeneratedIds = (value: unknown): unknown =>
 const takeSource = <T>(current: T, before: T, incoming: T): T =>
   same(current, before) ? incoming : current;
 const rowSame = (a: Entry, b: Entry) =>
-  a.key === b.key && a.value === b.value && a.enabled === b.enabled;
+  a.key === b.key && a.value === b.value && a.enabled === b.enabled && a.filePath === b.filePath;
 
 function mergeRows(current: Entry[], before: Entry[], incoming: Entry[]): Entry[] {
   const used = new Set<string>();
@@ -37,7 +37,9 @@ function mergeRows(current: Entry[], before: Entry[], incoming: Entry[]): Entry[
       result.push(local);
       continue;
     }
+    const filePath = takeSource(local.filePath, old.filePath, next.filePath);
     result.push({
+      ...(filePath !== undefined ? { filePath } : {}),
       id: local.id,
       key: takeSource(local.key, old.key, next.key),
       value: takeSource(local.value, old.value, next.value),
@@ -79,6 +81,7 @@ function mergeRequest(
       token: takeSource(current.auth.token, before.auth.token, incoming.auth.token),
     },
     body: {
+      filePath: takeSource(current.body.filePath, before.body.filePath, incoming.body.filePath),
       kind: takeSource(current.body.kind, before.body.kind, incoming.body.kind),
       text: takeSource(current.body.text, before.body.text, incoming.body.text),
       fields: mergeRows(current.body.fields, before.body.fields, incoming.body.fields),

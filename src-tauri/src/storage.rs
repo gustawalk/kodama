@@ -241,7 +241,10 @@ pub fn source_file_stamp(path: String) -> Result<String, String> {
 
 #[tauri::command]
 pub fn source_file_stamps(paths: Vec<String>) -> Vec<Option<String>> {
-    paths.iter().map(|path| source_stamp(Path::new(path)).ok()).collect()
+    paths
+        .iter()
+        .map(|path| source_stamp(Path::new(path)).ok())
+        .collect()
 }
 
 #[tauri::command]
@@ -258,11 +261,32 @@ pub fn read_source_file(path: String) -> Result<SourceFile, String> {
 }
 
 #[tauri::command]
+pub async fn pick_upload_file(app: AppHandle) -> Result<Option<String>, String> {
+    let (sender, receiver) = oneshot::channel();
+    app.dialog().file().pick_file(move |path| {
+        let _ = sender.send(path);
+    });
+    receiver
+        .await
+        .map_err(|_| "Open dialog failed".to_string())?
+        .map(|path| {
+            path.as_path()
+                .and_then(|path| path.to_str())
+                .map(str::to_owned)
+                .ok_or_else(|| "Choose a local file with a valid path".to_string())
+        })
+        .transpose()
+}
+
+#[tauri::command]
 pub async fn pick_source_file(app: AppHandle) -> Result<Option<SourceFile>, String> {
     let (sender, receiver) = oneshot::channel();
     app.dialog()
         .file()
-        .add_filter("OpenAPI source", &["json", "yaml", "yml", "ts", "tsx", "js", "mjs", "cjs"])
+        .add_filter(
+            "OpenAPI source",
+            &["json", "yaml", "yml", "ts", "tsx", "js", "mjs", "cjs"],
+        )
         .pick_file(move |path| {
             let _ = sender.send(path);
         });
@@ -300,7 +324,15 @@ pub async fn import_store(app: AppHandle) -> Result<Option<Store>, String> {
     validate(&store)?;
     for collection in &mut store.collections {
         for request in &mut collection.requests {
-            if !request.pre_script.trim().is_empty() || !request.post_script.trim().is_empty() {
+            if !request.pre_script.trim().is_empty()
+                || !request.post_script.trim().is_empty()
+                || request.body.file_path.is_some()
+                || request
+                    .body
+                    .fields
+                    .iter()
+                    .any(|field| field.file_path.is_some())
+            {
                 request.trusted = false;
             }
         }
@@ -320,7 +352,13 @@ pub async fn import_openapi_file(app: AppHandle) -> Result<Option<SourceFile>, S
     let Some(path) = receiver.await.map_err(|_| "Open dialog failed")? else {
         return Ok(None);
     };
-    read_source_file(path.as_path().ok_or("Choose a local OpenAPI file")?.to_string_lossy().into_owned()).map(Some)
+    read_source_file(
+        path.as_path()
+            .ok_or("Choose a local OpenAPI file")?
+            .to_string_lossy()
+            .into_owned(),
+    )
+    .map(Some)
 }
 
 #[tauri::command]
@@ -361,8 +399,24 @@ mod tests {
         assert_eq!(store.collections[0].requests.len(), 2);
         assert_eq!(store.collections[0].requests[0].kind, "websocket");
         assert_eq!(store.collections[0].requests[1].kind, "socketio");
-        assert_eq!(store.collections[0].requests[0].socket.as_ref().unwrap().examples.len(), 2);
-        assert_eq!(store.collections[0].requests[1].socket.as_ref().unwrap().examples.len(), 2);
+        assert_eq!(
+            store.collections[0].requests[0]
+                .socket
+                .as_ref()
+                .unwrap()
+                .examples
+                .len(),
+            2
+        );
+        assert_eq!(
+            store.collections[0].requests[1]
+                .socket
+                .as_ref()
+                .unwrap()
+                .examples
+                .len(),
+            2
+        );
     }
 
     #[test]
@@ -560,6 +614,7 @@ mod tests {
             folder_id: None,
             query: vec![],
             path_params: vec![crate::model::Entry {
+                file_path: None,
                 id: Uuid::new_v4().to_string(),
                 key: "id".into(),
                 value: "{{USER_ID}}".into(),
@@ -575,6 +630,7 @@ mod tests {
             source_key: None,
         };
         request.headers.push(crate::model::Entry {
+            file_path: None,
             id: Uuid::new_v4().to_string(),
             key: "Authorization".into(),
             value: "Bearer {{_.TOKEN}}".into(),
